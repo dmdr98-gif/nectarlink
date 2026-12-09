@@ -3,6 +3,7 @@
 import argparse
 import csv
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -10,15 +11,19 @@ import shlex
 import subprocess
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.request import urlopen
 import xml.etree.ElementTree as ET
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 import zxingcpp
 
 
 PHONE = "app.nectarlink"
 WEBTOON = "com.nhn.android.webtoon"
 CONTROL = "org.example.displayhandoff"
+CHROME = "com.android.chrome"
+TEST_PACKAGES = (WEBTOON, CONTROL, CHROME)
+PUBLIC_EPISODE = "https://m.comic.naver.com/webtoon/detail?titleId=783053&no=86"
 VIEWER_LINK = "webtoonkr://contentViewer?version=3&titleId=783053&no=86&league=WEBTOON"
 LIST_LINK = "webtoonkr://contentList?version=2&league=WEBTOON&titleId=783053"
 PAIR_COMPONENT = "app.nectarlink/.android.ui.MainActivity"
@@ -268,7 +273,7 @@ class Trial:
             display = re.match(r"\s*Display #?(\d+)\b", line)
             if display:
                 current = int(display[1])
-            if current is None or not any(pkg in line for pkg in (WEBTOON, CONTROL)):
+            if current is None or not any(pkg in line for pkg in TEST_PACKAGES):
                 continue
             if any(item in line for item in ("topResumedActivity=", "mResumedActivity", "Hist ", "* Task{")):
                 output.append((current, sanitize(line.strip())))
@@ -281,7 +286,7 @@ class Trial:
         in_test_window = False
         for line in window.splitlines():
             if re.match(r"\s*Window #\d+ Window\{", line):
-                in_test_window = WEBTOON in line or CONTROL in line
+                in_test_window = any(pkg in line for pkg in TEST_PACKAGES)
                 if in_test_window:
                     flags.append(sanitize(line.strip()))
             elif in_test_window and re.search(
@@ -397,6 +402,145 @@ class Trial:
         self.frame_stats("Default display after viewer link")
         self.shell("am", "force-stop", WEBTOON)
 
+    def chrome_first_run(self):
+        if "package:" not in result_text(self.shell("pm", "path", CHROME)):
+            raise Blocked("Chrome is not installed on the test emulator.")
+        launch = self.shell("am", "start", "-a", "android.intent.action.MAIN",
+                            "-c", "android.intent.category.LAUNCHER", "-p", CHROME)
+        if launch.returncode:
+            raise Blocked("Chrome could not start for ordinary first-run setup.")
+        optional = {
+            "use without an account", "continue without an account", "no thanks",
+            "not now", "maybe later", "skip", "got it",
+        }
+
+        def browser_ready():
+            for label, _, box in self.android_ui():
+                if normalize(label) in optional:
+                    self.android_click(box)
+                    return False
+            return any(
+                display == 0 and CHROME in line and "resumedactivity" in line.lower()
+                and "firstrun" not in line.lower()
+                for display, line in self.activity_trace()
+            )
+
+        eventually(browser_ready, 55, "Chrome did not finish ordinary first-run setup without signing in.")
+        self.shell("am", "force-stop", CHROME)
+
+    def chrome_panel_counts(self):
+        try:
+            import websocket
+        except ImportError:
+            self.note("Chrome DOM measurement needs optional websocket-client.")
+            return None
+
+        port = result_text(run(*self.adb, "forward", "tcp:0", "localabstract:chrome_devtools_remote"))
+        if not port.isdecimal():
+            return None
+        # Read presentation metadata from the browser's standard debugging
+        # interface. Never extract panel URLs, images, or page text.
+        expression = """(() => {
+          const meta = document.querySelector('meta[name="web-pv"]');
+          const page = meta ? meta.dataset.page : '';
+          const params = JSON.parse(meta?.dataset.params || '{}');
+          const panels = Array.from(document.querySelectorAll('img.toon_image'));
+          const rendered = panels.filter(img => img.complete && img.naturalWidth >= 200);
+          return {
+            episode: page === "MW_VIEWER" && String(params.titleNo) === "783053" &&
+              String(params.episodeNo) === "86" && document.title.includes("86"),
+            loaded: rendered.length,
+            visible: rendered.filter(img => {
+              const box = img.getBoundingClientRect();
+              return box.height > 30 && box.bottom > 0 && box.top < innerHeight;
+            }).length,
+          };
+        })()"""
+        origin = f"127.0.0.1:{port}"
+        try:
+            with urlopen(f"http://{origin}/json/list", timeout=4) as response:
+                tabs = json.load(response)
+            for tab in tabs:
+                page_url = urlsplit(tab.get("url", ""))
+                params = dict(parse_qsl(page_url.query))
+                if (page_url.hostname != "m.comic.naver.com" or page_url.path != "/webtoon/detail"
+                        or params.get("titleId") != "783053" or params.get("no") != "86"):
+                    continue
+                session = urlsplit(tab.get("webSocketDebuggerUrl", ""))
+                if session.scheme != "ws" or session.netloc != origin:
+                    continue
+                socket = websocket.create_connection(session.geturl(), timeout=5, suppress_origin=True)
+                try:
+                    socket.send(json.dumps({
+                        "id": 1, "method": "Runtime.evaluate",
+                        "params": {"expression": expression, "returnByValue": True},
+                    }))
+                    answer = json.loads(socket.recv())
+                    counts = answer.get("result", {}).get("result", {}).get("value", {})
+                    if answer.get("id") == 1 and set(counts) == {"episode", "loaded", "visible"}:
+                        return counts
+                finally:
+                    socket.close()
+        except (OSError, ValueError, websocket.WebSocketException):
+            return None
+        finally:
+            run(*self.adb, "forward", "--remove", f"tcp:{port}")
+        return None
+
+    def chrome_frame(self, desktop_window):
+        box = self.window_box(desktop_window)
+        if not box or box[2] <= box[0] or box[3] <= box[1]:
+            raise Blocked("Chrome has no measurable desktop app-window body.")
+        frame = self.desktop_image().crop(box)
+        body = frame.crop((frame.width // 8, frame.height // 5, frame.width * 7 // 8, frame.height * 9 // 10))
+        return frame, body.convert("L")
+
+    def public_web(self):
+        self.chrome_first_run()
+        display, window = self.open_window(CHROME)
+        try:
+            if window is None:
+                raise Blocked("The Chrome virtual display opened without an identifiable desktop app window.")
+            self.capture("chrome-app-window-start")
+            launch = self.shell("am", "start", "-W", "--display", str(display),
+                                "-a", "android.intent.action.VIEW", "-d", PUBLIC_EPISODE, "-p", CHROME,
+                                timeout=40)
+            (self.output / "chrome-public-episode-launch.txt").write_text(result_text(launch) + "\n")
+            if launch.returncode or b"Error:" in launch.stdout or b"Error:" in launch.stderr:
+                raise Blocked("Android could not open the public episode in Chrome on its existing virtual display.")
+            time.sleep(12)
+            trace = self.capture("chrome-public-episode")
+            if not any(where == display and CHROME in line and "resumedactivity" in line.lower() for where, line in trace):
+                raise Blocked("Chrome did not remain resumed on its existing NectarLink display after the HTTPS navigation.")
+            frame, before = self.chrome_frame(window)
+            title_seen = any(
+                re.search(r"(?<![\d.])86\s*화", text) for text, _ in self.desktop_lines(frame)
+            )
+            counts = self.chrome_panel_counts()
+            box = self.window_box(window)
+            x, y = center(box)
+            run("xdotool", "mousemove", str(x), str(y), "click", "--repeat", "4", "5")
+            time.sleep(3)
+            _, after = self.chrome_frame(window)
+            texture = ImageStat.Stat(after).stddev[0]
+            change = ImageStat.Stat(ImageChops.difference(before, after.resize(before.size))).mean[0]
+            self.note(f"Public Chrome episode on display {display}: 86화 visible in desktop OCR={title_seen}; "
+                      f"desktop body luma stddev={texture:.1f}; scroll luma change={change:.1f}.")
+            if not counts:
+                counts = self.chrome_panel_counts()
+            if counts:
+                self.note(f"Public Chrome DOM: exact episode={counts['episode']}; "
+                          f"loaded panels={counts['loaded']}; visible loaded panels={counts['visible']}.")
+            else:
+                self.note("The matching public Chrome page could not be inspected through the emulator's browser debugger.")
+            if counts and counts["episode"] and counts["visible"] > 0 and texture > 15 and change > 3:
+                self.note("Confirmed: the official public episode rendered and scrolled in a NectarLink Chrome app window.")
+            else:
+                self.note("Public Chrome playback was not confirmed by both page and desktop measurements.")
+        finally:
+            self.close_window(window)
+            self.shell("am", "force-stop", CHROME)
+
     def measure(self):
         self.shell("input", "keyevent", "KEYCODE_WAKEUP")
         self.shell("wm", "dismiss-keyguard")
@@ -409,6 +553,11 @@ class Trial:
         self.pair()
         self.open_apps()
 
+        try:
+            self.public_web()
+        except (Blocked, subprocess.TimeoutExpired) as error:
+            line = error if isinstance(error, Blocked) else "a Chrome test command timed out"
+            self.note(f"Public Chrome check could not finish: {line}.")
         if "package:" in result_text(self.shell("pm", "path", CONTROL)):
             try:
                 _, control_window = self.open_window(CONTROL)
