@@ -24,9 +24,12 @@ jobs:
       - name: Install display and UI tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb xdotool tesseract-ocr ffmpeg libxcb-cursor0 libxkbcommon-x11-0 libegl1
+          sudo apt-get install -y -qq xvfb xdotool x11-utils dbus-x11 ffmpeg tesseract-ocr tesseract-ocr-kor \
+            libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-image0 libxcb-glx0 libxcb-randr0 libxcb-shape0 \
+            libxcb-sync1 libxcb-xfixes0 libxcb-xkb1
           python3 -m venv "$RUNNER_TEMP/webtoon-python"
-          "$RUNNER_TEMP/webtoon-python/bin/pip" install --quiet Pillow zxing-cpp
+          "$RUNNER_TEMP/webtoon-python/bin/pip" install --quiet Pillow zxing-cpp websocket-client
           echo "$RUNNER_TEMP/webtoon-python/bin" >> "$GITHUB_PATH"
 
       - name: Prepare signed applications and Android 16
@@ -111,6 +114,11 @@ jobs:
           EOF
           Xvfb "$DISPLAY" -screen 0 1440x1000x24 -nolisten tcp >"$lab/xvfb.log" 2>&1 &
           display_pid=$!
+          for attempt in $(seq 1 12); do
+            xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 && break
+            sleep 1
+          done
+          xdpyinfo -display "$DISPLAY" >/dev/null
           adb start-server
           "$ANDROID_HOME/emulator/emulator" -avd Viewer -port 5554 -accel on -gpu swiftshader \
             -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics >"$lab/emulator.log" 2>&1 &
@@ -132,9 +140,24 @@ jobs:
           adb install-multiple "$lab/apps/com.nhn.android.webtoon.apk" "$lab/apps/config.arm64_v8a.apk" "$lab/apps/config.mdpi.apk"
           adb shell input keyevent KEYCODE_WAKEUP
           adb shell wm dismiss-keyguard
-          NECTARLINK_ADB_ONLY_SERIAL="$ANDROID_SERIAL" QT_QUICK_BACKEND=software \
+          installation="$lab/desktop/squashfs-root"
+          LD_LIBRARY_PATH="$installation/usr/lib" ldd "$installation/usr/bin/nectarlink-desktop" \
+            "$installation/usr/plugins/platforms/libqxcb.so" > "$lab/artifacts/desktop-libraries.txt"
+          if rg -n 'not found' "$lab/artifacts/desktop-libraries.txt"; then exit 1; fi
+          NECTARLINK_ADB_ONLY_SERIAL="$ANDROID_SERIAL" QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software \
             dbus-run-session -- "$lab/desktop/squashfs-root/AppRun" --data-dir "$lab/pc-data" >"$lab/desktop.log" 2>&1 &
           python scripts/webtoon-virtual/reproduce.py --serial "$ANDROID_SERIAL" --output "$lab/artifacts"
+
+      - name: Record startup errors
+        if: always()
+        run: |
+          lab="$RUNNER_TEMP/webtoon-lab"
+          mkdir -p "$lab/artifacts"
+          if [[ -f "$lab/desktop.log" ]]; then
+            grep -Ei 'failed|error|qt.qpa|undefined symbol|cannot|could not|XIO:' "$lab/desktop.log" \
+              | sed -E 's#nectarlink://pair[^[:space:]]+#(pairing link removed)#g' \
+              | tail -35 > "$lab/artifacts/desktop-startup.txt" || true
+          fi
 
       - name: Upload display diagnostics
         if: always()
