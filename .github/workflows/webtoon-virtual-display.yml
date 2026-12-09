@@ -1,0 +1,140 @@
+name: Webtoon virtual display reproduction
+
+on:
+  push:
+    branches: [ci/webtoon-virtual-display]
+    paths:
+      - .github/workflows/webtoon-virtual-display.yml
+      - scripts/webtoon-virtual/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-16:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DISPLAY: ":118"
+      ANDROID_SERIAL: emulator-5554
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install display and UI tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool tesseract-ocr ffmpeg libxcb-cursor0 libxkbcommon-x11-0 libegl1
+          python3 -m venv "$RUNNER_TEMP/webtoon-python"
+          "$RUNNER_TEMP/webtoon-python/bin/pip" install --quiet Pillow zxing-cpp
+          echo "$RUNNER_TEMP/webtoon-python/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare signed applications and Android 16
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/webtoon-lab"
+          mkdir -p "$lab"/{artifacts,apps,image,xdg,desktop}
+          cd "$lab/apps"
+          release=https://github.com/thtbee/nectarlink/releases/download/v0.1.6
+          curl --fail --silent --show-error --location --retry 2 "$release/Nectarlink-0.1.6-x86_64.AppImage" -o Nectarlink.AppImage
+          curl --fail --silent --show-error --location --retry 2 "$release/Nectarlink-0.1.6-android.apk" -o Nectarlink.apk
+          printf '%s  %s\n' \
+            37df29b5a90e21ee219d84956b88cb17ab53a930b71bdf6a0daf5b10977bfc74 Nectarlink.AppImage \
+            d1ac61018bb4c105ac68341259f308c7d40690b8e9e339aa7f12fcb43a8f6843 Nectarlink.apk \
+            | sha256sum -c -
+          curl --fail --silent --show-error --location --retry 2 "https://d.apkpure.net/b/XAPK/com.nhn.android.webtoon?version=latest" -o webtoon.xapk
+          unzip -j -q webtoon.xapk com.nhn.android.webtoon.apk config.arm64_v8a.apk config.mdpi.apk
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          test -x "$signer"
+          for apk in com.nhn.android.webtoon.apk config.arm64_v8a.apk config.mdpi.apk; do
+            "$signer" verify --print-certs "$apk" | grep -Fiq '0b8b8523bb4aeffa346e4bdd4fbf7d193450569aa14aaad4adfd94a3f7b227bb'
+          done
+          sha256sum com.nhn.android.webtoon.apk config.arm64_v8a.apk config.mdpi.apk > "$lab/artifacts/webtoon-apk-sha256.txt"
+          chmod +x Nectarlink.AppImage
+          cd "$lab/desktop"
+          "$lab/apps/Nectarlink.AppImage" --appimage-extract >/dev/null
+          cd "$lab/image"
+          curl --fail --silent --show-error --location --retry 2 \
+            "https://dl.google.com/android/repository/sys-img/google_apis_playstore/x86_64-36_r07.zip" -o android-36.zip
+          printf '%s  %s\n' 16fa3c441d29fde6c9eea2f766eecf77032d68b4 android-36.zip | sha1sum -c -
+          image="$ANDROID_HOME/system-images/android-36/google_apis_playstore"
+          mkdir -p "$image"
+          unzip -qo android-36.zip -d "$image"
+          rm -f android-36.zip
+
+      - name: Run the Android display comparison
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/webtoon-lab"
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          export ANDROID_AVD_HOME="$lab/avd"
+          export XDG_RUNTIME_DIR="$lab/xdg/runtime"
+          export XDG_CONFIG_HOME="$lab/xdg/config"
+          export XDG_CACHE_HOME="$lab/xdg/cache"
+          export XDG_DATA_HOME="$lab/xdg/data"
+          mkdir -p "$ANDROID_AVD_HOME/Viewer.avd" "$XDG_RUNTIME_DIR" "$lab/pc-data"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          cat > "$ANDROID_AVD_HOME/Viewer.ini" <<EOF
+          avd.ini.encoding=UTF-8
+          path=$ANDROID_AVD_HOME/Viewer.avd
+          target=android-36
+          EOF
+          cat > "$ANDROID_AVD_HOME/Viewer.avd/config.ini" <<'EOF'
+          AvdId=Viewer
+          PlayStore.enabled=true
+          abi.type=x86_64
+          avd.ini.displayname=Viewer
+          avd.ini.encoding=UTF-8
+          disk.dataPartition.size=6442450944
+          hw.cpu.arch=x86_64
+          hw.cpu.ncore=4
+          hw.gpu.enabled=yes
+          hw.gpu.mode=swiftshader
+          hw.keyboard=yes
+          hw.lcd.density=420
+          hw.lcd.height=1920
+          hw.lcd.width=1080
+          hw.ramSize=4096
+          image.sysdir.1=system-images/android-36/google_apis_playstore/x86_64/
+          skin.dynamic=yes
+          tag.id=google_apis_playstore
+          tag.display=Google Play
+          vm.heapSize=512
+          EOF
+          Xvfb "$DISPLAY" -screen 0 1440x1000x24 -nolisten tcp >"$lab/xvfb.log" 2>&1 &
+          display_pid=$!
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd Viewer -port 5554 -accel on -gpu swiftshader \
+            -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics >"$lab/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true; kill "$emulator_pid" "$display_pid" 2>/dev/null || true' EXIT
+          timeout 120 adb wait-for-device
+          for attempt in $(seq 1 90); do
+            boot=$(timeout 8 adb shell getprop sys.boot_completed || true)
+            [[ "$boot" != 1 ]] || break
+            sleep 3
+          done
+          [[ "$boot" == 1 ]]
+          {
+            adb shell getprop ro.build.version.release
+            adb shell getprop ro.product.cpu.abilist
+          } >"$lab/artifacts/android-platform.txt"
+          grep -Fq arm64-v8a "$lab/artifacts/android-platform.txt"
+          adb install "$lab/apps/Nectarlink.apk"
+          adb install-multiple "$lab/apps/com.nhn.android.webtoon.apk" "$lab/apps/config.arm64_v8a.apk" "$lab/apps/config.mdpi.apk"
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          NECTARLINK_ADB_ONLY_SERIAL="$ANDROID_SERIAL" QT_QUICK_BACKEND=software \
+            dbus-run-session -- "$lab/desktop/squashfs-root/AppRun" --data-dir "$lab/pc-data" >"$lab/desktop.log" 2>&1 &
+          python scripts/webtoon-virtual/reproduce.py --serial "$ANDROID_SERIAL" --output "$lab/artifacts"
+
+      - name: Upload display diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webtoon-virtual-display-evidence
+          path: |
+            ${{ runner.temp }}/webtoon-lab/artifacts/*.txt
+            ${{ runner.temp }}/webtoon-lab/artifacts/*.json
+          retention-days: 5
