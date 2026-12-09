@@ -283,7 +283,14 @@ class Trial:
                 "scan with your phone" in line or "no phone paired" in line for line in lines
             )
 
-        eventually(paired, 80, "The PC did not confirm the approved phone pairing.")
+        try:
+            eventually(paired, 80, "The PC did not confirm the approved phone pairing.")
+        except Blocked:
+            patterns = re.compile(r"couldn.t start|ecdsa|failed|pair again|timed out|unreachable", re.I)
+            for label, _, _ in self.android_ui():
+                if patterns.search(label):
+                    self.note("Phone pairing status: " + label[:190])
+            raise
         self.note("The desktop dismissed its pairing dialog after approval.")
 
     def activity_trace(self):
@@ -516,6 +523,25 @@ class Trial:
         body = frame.crop((frame.width // 8, frame.height // 5, frame.width * 7 // 8, frame.height * 9 // 10))
         return frame, body.convert("L")
 
+    def public_web_on_phone(self):
+        self.chrome_first_run()
+        launch = self.shell("am", "start", "-W", "--display", "0",
+                            "-a", "android.intent.action.VIEW", "-d", PUBLIC_EPISODE, "-p", CHROME,
+                            timeout=40)
+        if launch.returncode or b"Error:" in launch.stdout:
+            raise Blocked("Chrome could not open the published episode on the default display.")
+        try:
+            def check():
+                counts = self.chrome_panel_counts()
+                return counts if counts and counts["episode"] and counts["visible"] > 0 else None
+
+            counts = eventually(check, 30, "Chrome did not report a loaded visible panel for the public episode.")
+            self.capture("chrome-default-display")
+            self.frame_stats("Default Chrome display after public episode")
+            self.note(f"Default Chrome display: exact public episode confirmed, visible loaded panels={counts['visible']}.")
+        finally:
+            self.shell("am", "force-stop", CHROME)
+
     def public_web(self):
         self.chrome_first_run()
         display, window = self.open_window(CHROME)
@@ -571,6 +597,11 @@ class Trial:
             if "package:" not in result_text(self.shell("pm", "path", package)):
                 raise Blocked(f"{package} was not installed on the isolated AVD.")
         self.baseline()
+        try:
+            self.public_web_on_phone()
+        except (Blocked, subprocess.TimeoutExpired) as error:
+            message = error if isinstance(error, Blocked) else "a Chrome command timed out"
+            self.note(f"Default Chrome check could not finish: {message}.")
         self.pair()
         self.open_apps()
 
