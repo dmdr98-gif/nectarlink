@@ -71,9 +71,10 @@ jobs:
           fi
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           adb version
-          "$ANDROID_HOME/emulator/emulator" -accel-check
           test -c /dev/kvm
-          sudo chmod a+rw /dev/kvm
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sudo chmod u+rw /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
           export ANDROID_AVD_HOME="$lab/avd"
           export XDG_RUNTIME_DIR="$lab/xdg/runtime"
           export XDG_CONFIG_HOME="$lab/xdg/config"
