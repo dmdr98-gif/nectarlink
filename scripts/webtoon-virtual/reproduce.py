@@ -163,14 +163,20 @@ class Trial:
     def window_title(self, window):
         return result_text(run("xdotool", "getwindowname", window))
 
-    def window_box(self, window):
+    def window_geometry(self, window):
         if not window:
             return None
         output = run("xdotool", "getwindowgeometry", "--shell", window).stdout.decode()
         fields = dict(re.findall(r"^([A-Z]+)=(-?\d+)$", output, re.M))
         if not all(key in fields for key in ("X", "Y", "WIDTH", "HEIGHT")):
             return None
-        x, y, width, height = (int(fields[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+        return tuple(int(fields[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+
+    def window_box(self, window):
+        geometry = self.window_geometry(window)
+        if not geometry:
+            return None
+        x, y, width, height = geometry
         if width < 120 or height < 220:
             return None
         return (max(0, x + 8), max(0, y + 64), min(1440, x + width - 8), min(1000, y + height - 12))
@@ -205,6 +211,20 @@ class Trial:
             "NectarLink desktop did not open.",
         )
 
+        geometry = self.window_geometry(self.main_window)
+        if geometry:
+            x, y, width, height = geometry
+            self.note(f"Fresh desktop window: {width}x{height}.")
+            # The runner uses a disposable first-run profile. Open its setup
+            # and pairing controls directly if text recognition misses them.
+            run("xdotool", "mousemove", str(x + round(width * 0.935)),
+                str(y + round(height * 0.097)), "click", "1")
+            time.sleep(1.8)
+            if not zxingcpp.read_barcode(self.desktop_image()):
+                run("xdotool", "mousemove", str(x + round(width * 0.908)),
+                    str(y + round(height * 0.284)), "click", "1")
+                time.sleep(1.8)
+
         def qr_button():
             image = self.desktop_image()
             barcode = zxingcpp.read_barcode(image)
@@ -232,7 +252,8 @@ class Trial:
             labels = {normalize(label) for label, _, _ in nodes if label}
             for label, resource, box in nodes:
                 if resource.endswith(":id/permission_allow_button") and any(
-                    "nectarlink" in item and "notification" in item for item in labels
+                    "nectarlink" in item and ("notification" in item or "nearby devices" in item)
+                    for item in labels
                 ):
                     self.android_click(box)
                     return False
