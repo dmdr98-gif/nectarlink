@@ -66,6 +66,12 @@ jobs:
         run: |
           set -euo pipefail
           lab="$RUNNER_TEMP/webtoon-lab"
+          if [[ ! -x "$ANDROID_HOME/platform-tools/adb" || ! -x "$ANDROID_HOME/emulator/emulator" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "emulator"
+          fi
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          adb version
+          "$ANDROID_HOME/emulator/emulator" -accel-check
           test -c /dev/kvm
           sudo chmod a+rw /dev/kvm
           export ANDROID_AVD_HOME="$lab/avd"
